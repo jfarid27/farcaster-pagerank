@@ -8,15 +8,26 @@ Farcaster/Hypersnap interaction pipeline: fetch recent interactions, build a wei
 poetry install
 ```
 
-## Data flow
+## Run full pipeline (one step)
 
-Run in order. Each step reads from the previous step’s output.
+```bash
+poetry run python main.py
+```
 
-1. **Fetch interactions** → `data/interactions_past_day.csv`  
+This runs, in order: fetch interactions → build weighted edges → run PageRank. Outputs are written to `data/`.
+
+## Data flow (individual steps)
+
+You can also run each step separately. Each step reads from the previous step’s output.
+
+1. **Fetch interactions** → `data/interactions_past_week.csv`  
    - Columns: `from`, `to`, `type`, `timestamp` (follows, likes, recasts, mentions).  
-   - Uses **`/v1/events`** in reverse (newest-first); **no FID iteration**—only users with activity in the time window.  
-   - Falls back to FID iteration if the events API is unavailable.  
-   - Output is chunked by hour (oldest to newest). Rate-limited to &lt; 10 requests/second.
+   - **No FID iteration.** Uses the public HTTP API only (no changes to hypersnap):  
+     - **`/v1/info`** → current max block height per shard.  
+     - **Binary search** via **`/v1/eventById`** (event_id = height × 2¹⁴) to find the block height at 7 days ago.  
+     - **`/v1/events`** with `from_event_id` and `stop_id` (and `shard_index`) to fetch events from that block to current; paginates if the server returns `nextPageToken`.  
+   - Output is chunked by hour. Rate-limited to &lt; 10 requests/second.  
+   - Note: many nodes prune events older than ~3 days; for a full week you may need a node that retains 7 days of events.
 
    ```bash
    poetry run python scripts/fetch_past_week_interactions.py
@@ -48,9 +59,9 @@ Edit `constants.py`:
 | `INTERACTIONS_CSV` | Path for raw interactions (step 1). |
 | `EDGES_CSV` | Path for weighted edges (step 2). |
 | `PAGERANK_CSV` | Path for PageRank output (step 3). |
-| `PAST_DAYS` | Time window in days (e.g. `1` = past 24 hours). |
+| `PAST_DAYS` | Time window in days (e.g. `7` = past week). |
 | `MAX_REQUESTS_PER_SECOND` | Rate limit for the live node. |
-| `MAX_FIDS` | Max FIDs when using FID-iteration fallback (`None` = no limit). |
+| `MAX_EVENT_PAGES` | Max pages to fetch from `/v1/events` per shard (500 events/page). Stops when token empty or this limit. |
 
 ## Dependencies
 

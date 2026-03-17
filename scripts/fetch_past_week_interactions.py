@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
 Fetch interactions (follows, likes, recasts, mentions) from the Hypersnap/Farcaster
-node for the past day, chunked by hour, and append to a local CSV.
+HTTP API for the past week. Uses binary search on block height to find the block at
+"7 days ago", then fetches events from that block onward. No FID iteration.
 
-Uses the /v1/events stream (newest-first) when available so we do NOT iterate over
-each FID—only active users in the time window appear. Falls back to FID iteration
-if the events API is unavailable.
+- GET /v1/info → current max block height per shard
+- Binary search via /v1/eventById?event_id=<height<<14>&shard_index=N to get block timestamp
+- GET /v1/events?from_event_id=<start>&stop_id=<end>&shard_index=N&reverse=false to fetch events in range (paginate by advancing from_event_id to last id+1; HTTP API does not return nextPageToken)
+- Extract MERGE_MESSAGE events → interactions, filter by timestamp, write CSV
 
 Columns: from, to, type, timestamp.
 Rate-limited to under 10 requests per second.
@@ -29,13 +31,15 @@ from constants import (
     NODE_URL,
     INTERACTIONS_CSV,
     MAX_REQUESTS_PER_SECOND,
-    MAX_FIDS,
     PAST_DAYS,
+    MAX_EVENT_PAGES,
 )
 
 # Farcaster epoch: 2021-01-01 00:00:00 UTC
 FARCASTER_EPOCH = datetime(2021, 1, 1, tzinfo=timezone.utc)
 MIN_INTERVAL = 1.0 / MAX_REQUESTS_PER_SECOND
+# Event ID for block height H is H << 14 (BLOCK_CONFIRMED at sequence 0)
+EVENT_ID_BLOCK_SHIFT = 14
 
 
 def farcaster_now() -> int:
@@ -79,10 +83,123 @@ def fetch_json(
     return r.json()
 
 
-# ---- Event-stream fetch: no FID iteration ----
+def block_height_to_event_id(height: int) -> int:
+    """Event ID for the BLOCK_CONFIRMED event at the start of block height."""
+    return height << EVENT_ID_BLOCK_SHIFT
 
-def _rows_from_merge_message(msg: dict, cutoff_ts: int, now_ts: int) -> list[tuple[int, int, str, int]]:
-    """Convert a merge-message event body into interaction rows. Returns only rows in [cutoff_ts, now_ts]."""
+
+def get_max_heights(session: requests.Session, last_ts: list[float]) -> dict[int, int]:
+    """
+    GET /v1/info and return {shard_index: max_height} for shards that have FID data.
+    Shard 0 has numFidRegistrations=0 and returns 400 for eventById/events; only shards 1,2 (etc.) are used.
+    """
+    data = fetch_json(session, "/v1/info", last_ts=last_ts)
+    out: dict[int, int] = {}
+    for info in data.get("shardInfos") or []:
+        shard_id = info.get("shardId")
+        max_h = info.get("maxHeight")
+        num_fids = info.get("numFidRegistrations", 0) or 0
+        if (
+            shard_id is not None
+            and max_h is not None
+            and max_h > 0
+            and num_fids > 0
+        ):
+            out[int(shard_id)] = int(max_h)
+    return out
+
+
+def assert_api_ok(
+    session: requests.Session,
+    max_heights: dict[int, int],
+    last_ts: list[float],
+) -> None:
+    """
+    Light smoke test: assert /v1/eventById works for at least one shard.
+    Call after get_max_heights so we fail fast if the node returns 400 or unexpected format.
+    """
+    if not max_heights:
+        return
+    shard_index = next(iter(max_heights))
+    max_height = max_heights[shard_index]
+    event_id = block_height_to_event_id(max_height)
+    url = urljoin(NODE_URL + "/", "/v1/eventById") + "?" + urlencode(
+        {"event_id": event_id, "shard_index": shard_index}
+    )
+    r = rate_limited_get(session, url, last_ts)
+    if r.status_code != 200:
+        raise RuntimeError(
+            f"API smoke test failed: GET /v1/eventById (shard={shard_index}, event_id={event_id}) "
+            f"returned {r.status_code} instead of 200. Only use shards with numFidRegistrations>0."
+        )
+    data = r.json()
+    if not (data.get("blockConfirmedBody") or data.get("block_confirmed_body")):
+        raise RuntimeError(
+            f"API smoke test failed: /v1/eventById response missing blockConfirmedBody. Got keys: {list(data.keys())}"
+        )
+
+
+def get_block_timestamp(
+    session: requests.Session,
+    shard_index: int,
+    block_height: int,
+    last_ts: list[float],
+) -> int | None:
+    """
+    Get the Farcaster timestamp of the block at the given height.
+    Uses /v1/eventById with event_id = block_height << 14 (BLOCK_CONFIRMED event).
+    Returns None if the block is pruned or not found.
+    """
+    event_id = block_height_to_event_id(block_height)
+    try:
+        data = fetch_json(
+            session,
+            "/v1/eventById",
+            params={"event_id": event_id, "shard_index": shard_index},
+            last_ts=last_ts,
+        )
+    except requests.HTTPError as e:
+        if e.response is not None and e.response.status_code in (400, 404):
+            return None
+        raise
+    # BLOCK_CONFIRMED has blockConfirmedBody.timestamp (Farcaster timestamp)
+    body = data.get("blockConfirmedBody") or data.get("block_confirmed_body") or {}
+    ts = body.get("timestamp")
+    return int(ts) if ts is not None else None
+
+
+def binary_search_block_at_timestamp(
+    session: requests.Session,
+    shard_index: int,
+    max_height: int,
+    target_farcaster_ts: int,
+    last_ts: list[float],
+) -> int | None:
+    """
+    Binary search to find the smallest block height H such that block H's timestamp >= target_farcaster_ts.
+    Returns that height, or None if not found (e.g. target is before chain start or after prune).
+    """
+    lo, hi = 0, max_height
+    best: int | None = None
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        ts = get_block_timestamp(session, shard_index, mid, last_ts)
+        if ts is None:
+            # Block pruned or missing; try higher block
+            lo = mid + 1
+            continue
+        if ts >= target_farcaster_ts:
+            best = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+    return best
+
+
+def _rows_from_merge_message(
+    msg: dict, cutoff_ts: int, now_ts: int
+) -> list[tuple[int, int, str, int]]:
+    """Convert a merge-message event body into interaction rows in [cutoff_ts, now_ts]."""
     rows: list[tuple[int, int, str, int]] = []
     data = (msg.get("data") or {}) if isinstance(msg, dict) else {}
     msg_type = data.get("type") or ""
@@ -118,30 +235,38 @@ def _rows_from_merge_message(msg: dict, cutoff_ts: int, now_ts: int) -> list[tup
     return rows
 
 
-def fetch_interactions_via_events(
+PAGE_SIZE = 500
+
+
+def fetch_events_from_block_range(
     session: requests.Session,
+    shard_index: int,
+    start_event_id: int,
+    stop_event_id: int,
     cutoff_ts: int,
     now_ts: int,
     last_ts: list[float],
 ) -> list[tuple[int, int, str, int]]:
     """
-    Fetch interactions by streaming /v1/events in reverse (newest first).
-    No FID iteration—only users who had activity in the window appear.
+    Fetch events for one shard from start_event_id to stop_event_id (inclusive range).
+    Uses /v1/events with from_event_id, stop_id, reverse=false.
+    Paginates by advancing from_event_id to last_event_id+1 each page (the HTTP API does not
+    return nextPageToken, so we only ever receive the first page per request).
     """
     all_rows: list[tuple[int, int, str, int]] = []
-    page_token: str | None = None
+    from_eid = start_event_id
     page = 0
-    while True:
-        params = {"from_event_id": 0, "pageSize": 500, "reverse": "true"}
-        if page_token:
-            params["pageToken"] = page_token
+    while page < MAX_EVENT_PAGES:
+        params = {
+            "from_event_id": from_eid,
+            "stop_id": stop_event_id,
+            "shard_index": shard_index,
+            "pageSize": PAGE_SIZE,
+            "reverse": "false",
+        }
         data = fetch_json(session, "/v1/events", params, last_ts)
         events = data.get("events") or []
         page += 1
-        if not events and page == 1:
-            return []
-        # Events can be interleaved from multiple shards; stop only when a full page has no in-window messages
-        page_has_in_window = False
         for ev in events:
             ev_type = ev.get("type") or ev.get("hub_event_type") or ""
             if ev_type != "HUB_EVENT_TYPE_MERGE_MESSAGE":
@@ -150,181 +275,23 @@ def fetch_interactions_via_events(
             msg = body.get("message")
             if not msg:
                 continue
-            data_inner = (msg.get("data") or {}) if isinstance(msg, dict) else {}
-            ts = data_inner.get("timestamp") or 0
-            if cutoff_ts <= ts <= now_ts:
-                page_has_in_window = True
             for row in _rows_from_merge_message(msg, cutoff_ts, now_ts):
                 all_rows.append(row)
-        if not page_has_in_window and any(
-            (ev.get("type") or ev.get("hub_event_type") or "") == "HUB_EVENT_TYPE_MERGE_MESSAGE"
-            for ev in events
-        ):
-            # This page had merge messages but none in our window; we've passed the window
+        if page % 50 == 0:
+            print(
+                f"  Shard {shard_index}: {page} pages, {len(events)} events this page, "
+                f"{len(all_rows)} in-window interactions so far..."
+            )
+        if not events:
             break
-        page_token = data.get("nextPageToken") or data.get("next_page_token")
-        if not page_token:
+        last_id = events[-1].get("id")
+        if last_id is None:
             break
-    return all_rows
-
-
-def try_fetch_via_events(
-    session: requests.Session,
-    cutoff_ts: int,
-    now_ts: int,
-    last_ts: list[float],
-) -> list[tuple[int, int, str, int]] | None:
-    """Try event-stream fetch; return None if the API fails or returns no events."""
-    try:
-        rows = fetch_interactions_via_events(session, cutoff_ts, now_ts, last_ts)
-        return rows
-    except Exception as e:
-        print(f"Events API not used ({e}). Falling back to FID iteration.")
-        return None
-
-
-# ---- FID-iteration fallback ----
-
-def fetch_all_fids(
-    session: requests.Session, last_ts: list[float], max_fids: int | None = None
-) -> list[int]:
-    """Paginate /v1/fids for each shard that has FIDs (shards 1 and 2; shard 0 has none)."""
-    fids_set: set[int] = set()
-    for shard_id in (1, 2):
-        if max_fids is not None and len(fids_set) >= max_fids:
+        from_eid = int(last_id) + 1
+        if from_eid > stop_event_id:
             break
-        page_token: str | None = None
-        while True:
-            params = {"shard_id": shard_id, "pageSize": 500}
-            if page_token:
-                params["pageToken"] = page_token
-            data = fetch_json(session, "/v1/fids", params, last_ts)
-            for fid in data.get("fids") or []:
-                fids_set.add(int(fid))
-                if max_fids is not None and len(fids_set) >= max_fids:
-                    break
-            if max_fids is not None and len(fids_set) >= max_fids:
-                break
-            page_token = data.get("nextPageToken") or data.get("next_page_token")
-            if not page_token:
-                break
-    return sorted(fids_set)[:max_fids] if max_fids is not None else sorted(fids_set)
-
-
-def fetch_links_by_fid(
-    session: requests.Session,
-    fid: int,
-    min_ts: int,
-    max_ts: int,
-    last_ts: list[float],
-) -> list[tuple[int, int, str, int]]:
-    """Fetch follow links for fid; return rows (from, to, type, timestamp) in [min_ts, max_ts]."""
-    rows: list[tuple[int, int, str, int]] = []
-    page_token: str | None = None
-    while True:
-        params = {"fid": fid, "link_type": "follow", "pageSize": 100}
-        if page_token:
-            params["pageToken"] = page_token
-        data = fetch_json(session, "/v1/linksByFid", params, last_ts)
-        for msg in data.get("messages") or []:
-            d = msg.get("data") or {}
-            ts = d.get("timestamp") or 0
-            if ts < min_ts or ts > max_ts:
-                continue
-            body = d.get("linkBody") or {}
-            target = body.get("targetFid")
-            if target is not None:
-                rows.append((int(d.get("fid", fid)), int(target), "follow", ts))
-        page_token = data.get("nextPageToken") or data.get("next_page_token")
-        if not page_token:
-            break
-    return rows
-
-
-def fetch_reactions_by_fid(
-    session: requests.Session,
-    fid: int,
-    reaction_type: str,
-    min_ts: int,
-    max_ts: int,
-    last_ts: list[float],
-) -> list[tuple[int, int, str, int]]:
-    """Fetch reactions; return rows in [min_ts, max_ts]."""
-    rows: list[tuple[int, int, str, int]] = []
-    page_token: str | None = None
-    while True:
-        params = {"fid": fid, "reaction_type": reaction_type, "pageSize": 100}
-        if page_token:
-            params["pageToken"] = page_token
-        data = fetch_json(session, "/v1/reactionsByFid", params, last_ts)
-        for msg in data.get("messages") or []:
-            d = msg.get("data") or {}
-            ts = d.get("timestamp") or 0
-            if ts < min_ts or ts > max_ts:
-                continue
-            body = d.get("reactionBody") or {}
-            target_cast = body.get("targetCastId") or {}
-            to_fid = target_cast.get("fid")
-            if to_fid is not None:
-                type_name = "like" if reaction_type.lower() == "like" else "recast"
-                rows.append((int(d.get("fid", fid)), int(to_fid), type_name, ts))
-        page_token = data.get("nextPageToken") or data.get("next_page_token")
-        if not page_token:
-            break
-    return rows
-
-
-def fetch_mentions_for_fid(
-    session: requests.Session,
-    fid: int,
-    min_ts: int,
-    max_ts: int,
-    last_ts: list[float],
-) -> list[tuple[int, int, str, int]]:
-    """Fetch casts that mention this fid; return rows in [min_ts, max_ts]."""
-    rows: list[tuple[int, int, str, int]] = []
-    page_token: str | None = None
-    while True:
-        params = {"fid": fid, "pageSize": 100}
-        if page_token:
-            params["pageToken"] = page_token
-        data = fetch_json(session, "/v1/castsByMention", params, last_ts)
-        for msg in data.get("messages") or []:
-            d = msg.get("data") or {}
-            ts = d.get("timestamp") or 0
-            if ts < min_ts or ts > max_ts:
-                continue
-            from_fid = d.get("fid")
-            if from_fid is not None:
-                rows.append((int(from_fid), int(fid), "mention", ts))
-        page_token = data.get("nextPageToken") or data.get("next_page_token")
-        if not page_token:
-            break
-    return rows
-
-
-def fetch_interactions_via_fids(
-    session: requests.Session,
-    cutoff_ts: int,
-    now_ts: int,
-    last_ts: list[float],
-    max_fids: int | None,
-) -> list[tuple[int, int, str, int]]:
-    """Fallback: iterate FIDs and fetch links/reactions/mentions (filters by timestamp)."""
-    fids = fetch_all_fids(session, last_ts, max_fids=max_fids)
-    print(f"Using {len(fids)} FIDs (fallback; no event stream).")
-    all_rows: list[tuple[int, int, str, int]] = []
-    for i, fid in enumerate(fids):
-        if (i + 1) % 100 == 0:
-            print(f"  FID {i + 1}/{len(fids)}...")
-        for row in fetch_links_by_fid(session, fid, cutoff_ts, now_ts, last_ts):
-            all_rows.append(row)
-        for row in fetch_reactions_by_fid(session, fid, "Like", cutoff_ts, now_ts, last_ts):
-            all_rows.append(row)
-        for row in fetch_reactions_by_fid(session, fid, "Recast", cutoff_ts, now_ts, last_ts):
-            all_rows.append(row)
-        for row in fetch_mentions_for_fid(session, fid, cutoff_ts, now_ts, last_ts):
-            all_rows.append(row)
+    if page > 0:
+        print(f"  Shard {shard_index}: done after {page} pages, {len(all_rows)} in-window interactions.")
     return all_rows
 
 
@@ -338,18 +305,57 @@ def main() -> None:
     session = requests.Session()
     session.headers["Accept"] = "application/json"
 
-    # Prefer event stream (no FID iteration)
-    print(f"Fetching interactions (past {PAST_DAYS} day(s)) via /v1/events stream...")
-    all_rows = try_fetch_via_events(session, cutoff_ts, now_ts, last_ts)
-    if all_rows is None:
-        print("Falling back to FID iteration...")
-        all_rows = fetch_interactions_via_fids(
-            session, cutoff_ts, now_ts, last_ts, max_fids=MAX_FIDS
-        )
-    else:
-        print(f"Collected {len(all_rows)} interactions from event stream (no FID iteration).")
+    # 1) Current block heights from /v1/info (only shards with FID data)
+    print("Fetching /v1/info for current block heights...")
+    max_heights = get_max_heights(session, last_ts)
+    if not max_heights:
+        print("No shard heights from /v1/info (or no shards with numFidRegistrations>0). Cannot continue.")
+        sys.exit(1)
+    print(f"  Shard max heights: {max_heights}")
+    print("Smoke test: asserting /v1/eventById works for first shard...")
+    assert_api_ok(session, max_heights, last_ts)
+    print("  OK.")
 
-    # Bucket by hour and write
+    # 2) Binary search per shard to find block height at 7 days ago
+    print(f"Binary search for block height at {PAST_DAYS} day(s) ago (Farcaster ts >= {cutoff_ts})...")
+    start_heights: dict[int, int] = {}
+    for shard_index, max_height in max_heights.items():
+        if max_height <= 0:
+            continue
+        h = binary_search_block_at_timestamp(
+            session, shard_index, max_height, cutoff_ts, last_ts
+        )
+        if h is not None:
+            start_heights[shard_index] = h
+            print(f"  Shard {shard_index}: start height = {h} (max = {max_height})")
+        else:
+            start_heights[shard_index] = 0
+            print(f"  Shard {shard_index}: no block >= cutoff (may be pruned); using height 0")
+
+    if not start_heights:
+        print("No start height found for any shard. Node may prune events older than 3 days.")
+        print("Writing empty interactions file.")
+        with open(out_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["from", "to", "type", "timestamp"])
+        return
+
+    # 3) Fetch events from start block to current for each shard
+    print("Fetching events from start block to current...")
+    all_rows: list[tuple[int, int, str, int]] = []
+    for shard_index, start_h in start_heights.items():
+        max_h = max_heights.get(shard_index, 0)
+        if max_h <= start_h:
+            continue
+        start_eid = block_height_to_event_id(start_h)
+        stop_eid = block_height_to_event_id(max_h + 1) - 1  # inclusive end of last block
+        rows = fetch_events_from_block_range(
+            session, shard_index, start_eid, stop_eid, cutoff_ts, now_ts, last_ts
+        )
+        all_rows.extend(rows)
+        print(f"  Shard {shard_index}: {len(rows)} interactions")
+
+    # 4) Bucket by hour and write
     num_hours = max(1, int(PAST_DAYS * 24))
     buckets: list[list[tuple[int, int, str, int]]] = [[] for _ in range(num_hours)]
     hour_duration = (now_ts - cutoff_ts) // num_hours if (now_ts - cutoff_ts) else 1
