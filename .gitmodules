@@ -1,0 +1,6 @@
+[submodule "deps/monorepo"]
+	path = deps/monorepo
+	url = https://github.com/QuilibriumNetwork/monorepo.git
+[submodule "deps/hypersnap"]
+	path = deps/hypersnap
+	url = https://github.com/farcasterorg/hypersnap
